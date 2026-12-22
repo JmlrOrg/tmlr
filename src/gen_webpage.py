@@ -313,6 +313,7 @@ if __name__ == "__main__":
         'expert_reviewers_2023': get_expert_reviewers('TMLR/Expert_Reviewers/2023'),
         'expert_reviewers_2024': get_expert_reviewers('TMLR/Expert_Reviewers/2024'),
         'expert_reviewers_2025': get_expert_reviewers('TMLR/Expert_Reviewers/2025'),
+        'expert_reviewers_2026': get_expert_reviewers('TMLR/Expert_Reviewers/2026'),
         # 'reviewers': get_all_reviewers(),
         'papers': get_papers()
     }
