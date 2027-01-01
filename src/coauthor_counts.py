@@ -1,33 +1,35 @@
 """
-TMLR author-count reporter, coded up using Opus 4.8. 
+TMLR author-count reporter, coded up using Opus 5.6.
 
-Log in with your OpenReview account; this prints a comma-separated list giving
-the number of authors on each paper YOU submitted to TMLR (Transactions on
-Machine Learning Research) during the current calendar year.
+Log in with your OpenReview account; this lists each paper YOU submitted to TMLR
+(Transactions on Machine Learning Research) during the last 365 days, and ends
+with a comma-separated list of the number of authors on each paper.
 
-Your identity is taken from the authenticated session, so you are not asked for
-a profile id -- just your login email and password.
+Your identity is taken from the authenticated session, so you are not normally
+asked for a profile id.
 
 Setup:
     pip install openreview-py          # requires Python 3.9+
 Run:
-    python tmlr_author_counts.py
+    python coauthor_counts.py
 
 Notes:
   * TMLR is hosted on OpenReview's API v2 (https://api2.openreview.net).
   * Papers are matched by authorship: a paper counts if you are listed among its
     authors, whether or not you were the one who submitted it. The query is
     permission-aware, so your own under-review double-blind papers are included.
-  * "Submitted in the current calendar year" uses each paper's submission
-    timestamp (note.cdate) in UTC. Swap timezone.utc -> None for local time.
+  * Accepted, rejected, withdrawn and desk-rejected papers all count, by design.
+  * "Last 365 days" is a sliding window ending at the moment you run the script,
+    based on each paper's submission timestamp (note.cdate). Dates print in UTC.
 """
 
 import sys
 import json
 import base64
 import getpass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+import requests            # installed with openreview-py
 import openreview          # pip install openreview-py
 import openreview.api      # API v2 client lives here
 
@@ -35,6 +37,17 @@ import openreview.api      # API v2 client lives here
 # Every paper submitted to TMLR carries this invitation on its submission note.
 TMLR_SUBMISSION_INVITATION = "TMLR/-/Submission"
 
+# Count papers submitted within this many days before now.
+WINDOW_DAYS = 365
+
+API_ERRORS = (openreview.OpenReviewException, requests.RequestException)
+
+
+def warn(message):
+    print(f"WARNING: {message}", file=sys.stderr)
+
+
+# --- Reading notes -------------------------------------------------------------
 
 def note_invitations(note):
     """Return a note's invitation id(s) as a list (v2 uses .invitations)."""
@@ -45,12 +58,25 @@ def note_invitations(note):
     return [inv] if inv else []
 
 
-def author_identifiers(profile):
-    """All tilde-ids tied to one profile (a person may have several names).
+def field_value(note, name):
+    """Value of a content field, or None if it is missing or hidden."""
+    field = (note.content or {}).get(name)
+    return field.get("value") if isinstance(field, dict) else field
 
-    Profile.content can come back as None (e.g. the sparse profile cached at
-    login), so guard it -- the canonical id alone is enough to find papers.
-    """
+
+def count_authors(note):
+    """Number of authors on a note, or 0 if no author list is readable."""
+    for name in ("authorids", "authors"):
+        value = field_value(note, name)
+        if isinstance(value, list) and value:
+            return len(value)
+    return 0
+
+
+# --- Identity ------------------------------------------------------------------
+
+def author_identifiers(profile):
+    """All tilde-ids tied to one profile (a person may have several names)."""
     ids = {profile.id} if getattr(profile, "id", None) else set()
     content = getattr(profile, "content", None) or {}
     for name in content.get("names", []) or []:
@@ -60,7 +86,7 @@ def author_identifiers(profile):
 
 
 def _tilde_from_token(token):
-    """Pull the first ~Tilde_Id out of a JWT auth token's payload."""
+    """Pull a ~Tilde_Id out of a JWT auth token's payload."""
     if not token:
         return None
     try:
@@ -102,18 +128,25 @@ def session_user_id(client):
 
 
 def fetch_profile(client, tilde_id):
-    """Full Profile for a tilde id via search_profiles(ids=[...]), or None."""
+    """Full Profile for a tilde id, or None if it can't be retrieved."""
     try:
         profiles = client.search_profiles(ids=[tilde_id])
-    except Exception:
+    except API_ERRORS as err:
+        warn(f"profile lookup failed: {err}")
         return None
     return profiles[0] if profiles else None
 
 
+# --- Main ----------------------------------------------------------------------
+
 def main():
+    incomplete = False     # set when something may have been missed
+
     # --- 1. Log in -------------------------------------------------------------
     login_email = input("OpenReview login email: ").strip()
     password = getpass.getpass("OpenReview password: ")
+    if not login_email or not password:
+        sys.exit("Email and password are both required.")
 
     try:
         client = openreview.api.OpenReviewClient(
@@ -121,53 +154,88 @@ def main():
             username=login_email,
             password=password,
         )
-    except openreview.OpenReviewException as err:
+    except API_ERRORS as err:
         sys.exit(f"Login failed: {err}")
 
-    # --- 2. Figure out who you are (from the session, not by asking) -----------
+    # --- 2. Figure out who you are ---------------------------------------------
     uid = session_user_id(client)
-    if not uid:
+    typed_id = not uid
+    if typed_id:
         uid = input("Couldn't read your identity from the session. "
                     "Enter your ~Tilde_Id: ").strip()
+        if not uid.startswith("~"):
+            sys.exit("A profile id must start with '~', e.g. ~Jane_Doe1.")
 
     profile = fetch_profile(client, uid)
-    my_tilde_ids = author_identifiers(profile) if profile is not None else {uid}
-    if not my_tilde_ids:
-        sys.exit("Could not determine your OpenReview profile id.")
-    print(f"Analyzing TMLR submissions for {uid}")
+    if profile is not None:
+        tilde_ids = {uid} | author_identifiers(profile)
+    elif typed_id:
+        sys.exit(f"Could not find an OpenReview profile for {uid}.")
+    else:
+        tilde_ids = {uid}
+        incomplete = True
+        warn(f"searching only for {uid}; papers listed under your other "
+             "name ids may be missing.")
+
+    # OpenReview masks emails in profiles, so other addresses must be typed in.
+    extra = input("Other emails coauthors may have listed for you "
+                  "(comma-separated, Enter to skip): ")
+    emails = {e.strip().lower() for e in [login_email, *extra.split(",")]
+              if "@" in e}
+
+    print(f"\nAnalyzing TMLR submissions for {uid}")
 
     # --- 3. Collect your TMLR submissions --------------------------------------
     # content={'authorids': ...} returns your papers across all venues
     # (permission-aware); keep the TMLR submissions. get_all_notes() paginates.
     tmlr_notes = {}
-    for tilde_id in my_tilde_ids:
-        for note in client.get_all_notes(content={"authorids": tilde_id}):
-            if any(inv.startswith(TMLR_SUBMISSION_INVITATION)
-                   for inv in note_invitations(note)):
+    for identifier in [*sorted(tilde_ids), *sorted(emails)]:
+        try:
+            notes = client.get_all_notes(content={"authorids": identifier})
+        except API_ERRORS as err:
+            if not identifier.startswith("~"):
+                warn(f"search for {identifier} failed: {err}")
+                incomplete = True
+                continue
+            sys.exit(f"Search for {identifier} failed: {err}")
+        for note in notes:
+            if TMLR_SUBMISSION_INVITATION in note_invitations(note):
                 tmlr_notes[note.id] = note
 
-    # --- 4. Filter to the current calendar year and count authors --------------
-    current_year = datetime.now(timezone.utc).year
+    # --- 4. Filter to the sliding window and count authors ---------------------
+    window_start = datetime.now(timezone.utc) - timedelta(days=WINDOW_DAYS)
     counts = []
-    for note in sorted(tmlr_notes.values(), key=lambda n: n.cdate or 0):
+    num_papers = 0
+    for note in sorted(tmlr_notes.values(), key=lambda n: n.cdate or n.tcdate or 0):
+        title = field_value(note, "title") or "(title hidden)"
+
         submitted_ms = note.cdate if note.cdate is not None else note.tcdate
         if submitted_ms is None:
+            warn(f"no submission date for {note.id} ({title}); not counted.")
+            incomplete = True
             continue
         submitted = datetime.fromtimestamp(submitted_ms / 1000, tz=timezone.utc)
-        if submitted.year != current_year:
+        if submitted <= window_start:
+            continue
+        num_papers += 1
+
+        num_authors = count_authors(note)
+        if num_authors == 0:
+            warn(f"no readable author list for {note.id} ({title}); "
+                 "left out of the author counts.")
+            incomplete = True
+            print(f"[{submitted.date()}]  ? authors  {title}")
             continue
 
-        authorids = (note.content or {}).get("authorids", {})
-        num_authors = len(authorids.get("value", []) if isinstance(authorids, dict) else [])
         counts.append(num_authors)
-
-        title_field = (note.content or {}).get("title", {})
-        title = title_field.get("value", "(title hidden)") if isinstance(title_field, dict) else "(title hidden)"
         print(f"[{submitted.date()}] {num_authors:>2} authors  {title}")
 
-    print(f"\n{len(counts)} TMLR submission(s) in {current_year}")
+    print(f"\n{num_papers} TMLR submission(s) in the last {WINDOW_DAYS} days "
+          f"(since {window_start:%Y-%m-%d %H:%M} UTC)")
+    if incomplete:
+        print("NOTE: these results may be incomplete; see the warnings above.")
 
-    # --- 5. Final labeled output, last line --------------------------------
+    # --- 5. Final labeled output, last line ------------------------------------
     print(f"\nNumber of authors: {','.join(str(c) for c in counts)}")
 
 
